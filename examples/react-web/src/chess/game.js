@@ -7,6 +7,7 @@
  */
 
 import Chess from 'chess.js';
+import { INVALID_MOVE } from 'boardgame.io/core';
 
 // Helper to instantiate chess.js correctly on
 // both browser and Node.
@@ -33,9 +34,11 @@ const ChessGame = {
         (chess.turn() == 'w' && ctx.currentPlayer == '1') ||
         (chess.turn() == 'b' && ctx.currentPlayer == '0')
       ) {
-        return { ...G };
+        return INVALID_MOVE;
       }
-      chess.move(san);
+      if (chess.move(san) === null) {
+        return INVALID_MOVE;
+      }
       return { pgn: chess.pgn() };
     },
   },
