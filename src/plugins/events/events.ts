@@ -49,6 +49,7 @@ export interface EventsAPI {
 export interface PrivateEventsAPI {
   _private: {
     isUsed(): boolean;
+    hasPendingTurnEnd(ctx: Ctx): boolean;
     updateTurnContext(ctx: Ctx, methodType: GameMethod | undefined): void;
     unsetCurrentMethod(): void;
     update(state: State): State;
@@ -74,6 +75,7 @@ export class Events {
   currentPhase: string;
   currentTurn: number;
   currentMethod?: GameMethod;
+  private nextEventIndex = 0;
 
   constructor(flow: Game['flow'], ctx: Ctx, playerID?: PlayerID) {
     this.flow = flow;
@@ -111,6 +113,20 @@ export class Events {
     return this.dispatch.length > 0;
   }
 
+  hasPendingTurnEnd({ turn, phase }: Ctx): boolean {
+    for (let i = this.nextEventIndex; i < this.dispatch.length; i++) {
+      const event = this.dispatch[i];
+      if (
+        event.turn === turn &&
+        event.phase === phase &&
+        (event.type === 'endTurn' || event.type === 'pass')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   updateTurnContext(ctx: Ctx, methodType: GameMethod | undefined) {
     this.currentPhase = ctx.phase;
     this.currentTurn = ctx.turn;
@@ -138,8 +154,8 @@ export class Events {
       },
     });
 
-    EventQueue: for (let i = 0; i < this.dispatch.length; i++) {
-      const event = this.dispatch[i];
+    EventQueue: while (this.nextEventIndex < this.dispatch.length) {
+      const event = this.dispatch[this.nextEventIndex++];
       const turnHasEnded = event.turn !== state.ctx.turn;
 
       // This protects against potential infinite loops if specific events are called on hooks.

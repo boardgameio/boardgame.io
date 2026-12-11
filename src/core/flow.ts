@@ -17,6 +17,7 @@ import {
 } from './turn-order';
 import { gameEvent } from './action-creators';
 import * as plugin from '../plugins/main';
+import { hasPendingTurnEnd } from '../plugins/plugin-events';
 import * as logging from './logger';
 import type {
   ActionPayload,
@@ -470,7 +471,7 @@ export function Flow({
       phaseConfig.turn.maxMoves &&
       currentPlayerMoves >= phaseConfig.turn.maxMoves
     ) {
-      return true;
+      return !hasPendingTurnEnd(state);
     }
 
     return phaseConfig.turn.wrapped.endIf(state);
