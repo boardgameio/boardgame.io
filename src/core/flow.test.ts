@@ -9,7 +9,7 @@
 import { makeMove, gameEvent } from './action-creators';
 import { Client } from '../client/client';
 import { Flow } from './flow';
-import { TurnOrder } from './turn-order';
+import { Stage, TurnOrder } from './turn-order';
 import { error } from '../core/logger';
 import type { Ctx, State, Game, PlayerID, MoveFn } from '../types';
 
@@ -514,7 +514,72 @@ describe('turn', () => {
     });
   });
 
+  test.each(['moveLimit', 'maxMoves'])(
+    'preserves explicit endTurn arguments when reaching %s',
+    (limit) => {
+      const client = Client({
+        game: {
+          moves: {
+            A: ({ events }) => {
+              events.endTurn({ next: '2' });
+            },
+          },
+          turn: { [limit]: 1 },
+        },
+        numPlayers: 3,
+      });
+
+      client.moves.A();
+
+      expect(client.getState().ctx).toMatchObject({
+        turn: 2,
+        currentPlayer: '2',
+      });
+    },
+  );
+
+  test('preserves pass arguments when reaching maxMoves', () => {
+    const client = Client({
+      game: {
+        moves: {
+          A: ({ events }) => {
+            events.pass({ remove: true });
+          },
+        },
+        turn: { maxMoves: 1 },
+      },
+      numPlayers: 3,
+    });
+
+    client.moves.A();
+
+    expect(client.getState().ctx.playOrder).toEqual(['1', '2']);
+  });
+
   describe('endIf', () => {
+    test('runs for a stage event queued after an explicit turn end', () => {
+      const client = Client({
+        game: {
+          moves: {
+            A: ({ events }) => {
+              events.endTurn();
+            },
+          },
+          turn: {
+            onBegin: ({ ctx, events }) => {
+              if (ctx.turn === 2) events.setActivePlayers({ all: Stage.NULL });
+            },
+            endIf: ({ ctx }) => ctx.turn === 2,
+          },
+        },
+        numPlayers: 3,
+      });
+
+      client.moves.A();
+
+      expect(client.getState().ctx.turn).toBe(3);
+    });
+
     test('global', () => {
       const game: Game = {
         moves: {
