@@ -6,7 +6,7 @@
  * https://opensource.org/licenses/MIT.
  */
 
-import type { Plugin } from '../types';
+import type { Plugin, State } from '../types';
 import type { PrivateEventsAPI, EventsAPI } from './events/events';
 import { Events } from './events/events';
 
@@ -36,5 +36,10 @@ const EventsPlugin: Plugin<EventsAPI & PrivateEventsAPI> = {
 };
 
 export default EventsPlugin;
+
+export function takeTurnEndPhaseChange({ ctx, plugins }: State) {
+  const api: PrivateEventsAPI | undefined = plugins?.events?.api;
+  return api?._private.takeTurnEndPhaseChange(ctx);
+}
 
 export { type EventsAPI } from './events/events';
