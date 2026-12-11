@@ -1996,14 +1996,16 @@ describe('events in hooks', () => {
       expect(state.ctx.phase).toBeNull();
     });
 
-    test('can end phase from turn.onEnd', () => {
+    test('ends phase from turn.onEnd without starting another turn in that phase', () => {
+      const onBegin = jest.fn();
+      const onEnd = jest.fn(conditionalEndPhase);
       const client = Client({
         game: {
           moves,
           phases: {
             A: {
               start: true,
-              turn: { onEnd: conditionalEndPhase },
+              turn: { onBegin, onEnd },
             },
           },
         },
@@ -2017,12 +2019,69 @@ describe('events in hooks', () => {
       client.moves.setAutoEnd();
       client.events.endTurn();
       state = client.getState();
-      // TODO: This is likely not the desired behaviour. Turn 1 is ended,
-      // then the phase is ended, automatically ending turn 2, ending up in turn 3.
-      // Turn 2 is effectively skipped. Works better with TurnOrder.CONTINUE.
-      expect(state.ctx.turn).toBe(3);
-      expect(state.ctx.currentPlayer).toBe('0');
+      expect(onBegin).toHaveBeenCalledTimes(1);
+      expect(onEnd).toHaveBeenCalledTimes(1);
+      expect(state.ctx.turn).toBe(2);
+      expect(state.ctx.currentPlayer).toBe('1');
       expect(state.ctx.phase).toBeNull();
+    });
+
+    test('sets a new phase from turn.onEnd without skipping a player', () => {
+      const client = Client({
+        numPlayers: 3,
+        game: {
+          setup: () => ({ ended: [], started: [] }),
+          moves: {
+            finish: ({ events }) => {
+              events.endTurn();
+            },
+          },
+          turn: {
+            onBegin: ({ G, ctx }) => {
+              G.started.push([ctx.phase, ctx.currentPlayer]);
+            },
+            onEnd: ({ G, ctx, events }) => {
+              G.ended.push([ctx.phase, ctx.currentPlayer]);
+              if (ctx.phase === null) events.setPhase('B');
+            },
+          },
+          phases: { B: {} },
+        },
+      });
+
+      client.moves.finish();
+
+      const { G, ctx } = client.getState();
+      expect(G.ended).toEqual([[null, '0']]);
+      expect(G.started).toEqual([
+        [null, '0'],
+        ['B', '1'],
+      ]);
+      expect(ctx).toMatchObject({ phase: 'B', turn: 2, currentPlayer: '1' });
+    });
+
+    test('does not end another turn when two phase changes target the same phase', () => {
+      const client = Client({
+        game: {
+          turn: {
+            onEnd: ({ ctx, events }) => {
+              if (ctx.turn === 1) {
+                events.endPhase();
+                events.setPhase('B');
+              }
+            },
+          },
+          phases: { B: {} },
+        },
+      });
+
+      client.events.endTurn();
+
+      expect(client.getState().ctx).toMatchObject({
+        phase: null,
+        turn: 2,
+        currentPlayer: '1',
+      });
     });
 
     test('cannot end phase from phase.onEnd', () => {

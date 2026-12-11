@@ -49,6 +49,7 @@ export interface EventsAPI {
 export interface PrivateEventsAPI {
   _private: {
     isUsed(): boolean;
+    takeTurnEndPhaseChange(ctx: Ctx): { arg?: { next: string } } | undefined;
     updateTurnContext(ctx: Ctx, methodType: GameMethod | undefined): void;
     unsetCurrentMethod(): void;
     update(state: State): State;
@@ -109,6 +110,19 @@ export class Events {
 
   isUsed() {
     return this.dispatch.length > 0;
+  }
+
+  takeTurnEndPhaseChange({ turn, phase }: Ctx) {
+    const index = this.dispatch.findIndex(
+      (event) =>
+        event.calledFrom === GameMethod.TURN_ON_END &&
+        event.turn === turn &&
+        event.phase === phase &&
+        (event.type === 'endPhase' || event.type === 'setPhase'),
+    );
+    if (index === -1) return;
+    const [event] = this.dispatch.splice(index, 1);
+    return event.type === 'setPhase' ? { arg: { next: event.args[0] } } : {};
   }
 
   updateTurnContext(ctx: Ctx, methodType: GameMethod | undefined) {
@@ -208,7 +222,12 @@ export class Events {
 
           // If the phase already ended some other way,
           // don't try to end the phase again.
-          if (event.phase !== state.ctx.phase) continue EventQueue;
+          if (
+            event.phase !== state.ctx.phase ||
+            (event.calledFrom === GameMethod.TURN_ON_END && turnHasEnded)
+          ) {
+            continue EventQueue;
+          }
           break;
         }
       }

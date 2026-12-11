@@ -17,6 +17,7 @@ import {
 } from './turn-order';
 import { gameEvent } from './action-creators';
 import * as plugin from '../plugins/main';
+import { takeTurnEndPhaseChange } from '../plugins/plugin-events';
 import * as logging from './logger';
 import type {
   ActionPayload,
@@ -214,6 +215,7 @@ export function Flow({
       automatic?: boolean;
       playerID?: PlayerID;
       force?: boolean;
+      turnAlreadyEnded?: boolean;
     }[],
   ): State {
     const phasesEnded = new Set();
@@ -286,6 +288,14 @@ export function Flow({
             phase: state.ctx.phase,
             automatic: true,
           });
+          continue;
+        }
+      }
+
+      if (fn === EndTurn && next.length === 1 && next[0].fn === UpdateTurn) {
+        const phaseChange = takeTurnEndPhaseChange(state);
+        if (phaseChange) {
+          events.push({ fn: EndPhase, turnAlreadyEnded: true, ...phaseChange });
           continue;
         }
       }
@@ -497,10 +507,16 @@ export function Flow({
 
   function EndPhase(
     state: State,
-    { arg, next, turn: initialTurn, automatic }: any,
+    { arg, next, turn: initialTurn, automatic, turnAlreadyEnded }: any,
   ): State {
     // End the turn first.
-    state = EndTurn(state, { turn: initialTurn, force: true, automatic: true });
+    if (!turnAlreadyEnded) {
+      state = EndTurn(state, {
+        turn: initialTurn,
+        force: true,
+        automatic: true,
+      });
+    }
 
     const { phase, turn } = state.ctx;
 
