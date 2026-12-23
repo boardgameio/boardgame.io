@@ -108,7 +108,7 @@ export class SocketIO {
     const { matchID } = client;
     const matchClients = this.roomInfo.get(matchID);
     matchClients.delete(socketID);
-    // If the match is now empty, delete its promise queue & client ID list.
+    // If the match is now empty, delete its client ID list & promise queue.
     if (matchClients.size === 0) {
       this.unsubscribePubSubChannel(matchID);
       this.roomInfo.delete(matchID);
@@ -276,16 +276,22 @@ export class SocketIO {
   getMatchQueue(matchID: string): PQueue {
     if (!this.perMatchQueue.has(matchID)) {
       // PQueue should process only one action at a time.
-      this.perMatchQueue.set(matchID, new PQueue({ concurrency: 1 }));
+      const matchQueue = new PQueue({ concurrency: 1 });
+      matchQueue.on('idle', () => this.deleteMatchQueue(matchID));
+      this.perMatchQueue.set(matchID, matchQueue);
     }
     return this.perMatchQueue.get(matchID);
   }
 
   /**
-   * Delete a PQueue for a given matchID.
+   * Delete the PQueue for a given matchID, unless the match still has clients
+   * or the queue still has work: later work must wait for it to finish.
    * @param matchID
    */
   deleteMatchQueue(matchID: string): void {
+    const matchQueue = this.perMatchQueue.get(matchID);
+    if (!matchQueue || this.roomInfo.has(matchID)) return;
+    if (matchQueue.size > 0 || matchQueue.pending > 0) return;
     this.perMatchQueue.delete(matchID);
   }
 }

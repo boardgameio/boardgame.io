@@ -112,6 +112,17 @@ export const configureRouter = ({
     sendAll: () => {},
   };
 
+  /**
+   * Changing a match reads its metadata, then writes all of it back. Take turns
+   * with the other requests and the sockets of the match, so that none of them
+   * overwrites a change it hasn't seen.
+   */
+  const runInMatchQueue = <T>(
+    matchID: string,
+    task: () => Promise<T>,
+  ): Promise<T> =>
+    transport ? transport.getMatchQueue(matchID).add(task) : task();
+
   const broadcastMatchData = (matchID: string, metadata: Server.MatchData) => {
     if (!transport) return;
     const { players } = createClientMatchData(matchID, metadata);
@@ -208,13 +219,15 @@ export const configureRouter = ({
     const gameName = ctx.params.name;
     const { playerID, credentials } = getLeaveBody(ctx);
 
-    await clearPlayerSlot({
-      ctx,
-      matchID,
-      gameName,
-      playerID,
-      credentials,
-    });
+    await runInMatchQueue(matchID, () =>
+      clearPlayerSlot({
+        ctx,
+        matchID,
+        gameName,
+        playerID,
+        credentials,
+      }),
+    );
     ctx.body = {};
   };
   /**
@@ -368,43 +381,45 @@ export const configureRouter = ({
       ctx.throw(403, 'playerName is required');
     }
 
-    const { metadata } = await (db as StorageAPI.Async).fetch(matchID, {
-      metadata: true,
-    });
-    if (!metadata) {
-      ctx.throw(404, 'Match ' + matchID + ' not found');
-    }
-
-    if (playerID === undefined || playerID === null) {
-      playerID = getFirstAvailablePlayerID(metadata.players);
-      if (playerID === undefined) {
-        const numPlayers = getNumPlayers(metadata.players);
-        ctx.throw(
-          409,
-          `Match ${matchID} reached maximum number of players (${numPlayers})`,
-        );
+    await runInMatchQueue(matchID, async () => {
+      const { metadata } = await (db as StorageAPI.Async).fetch(matchID, {
+        metadata: true,
+      });
+      if (!metadata) {
+        ctx.throw(404, 'Match ' + matchID + ' not found');
       }
-    }
 
-    if (!metadata.players[playerID]) {
-      ctx.throw(404, 'Player ' + playerID + ' not found');
-    }
-    if (metadata.players[playerID].name) {
-      ctx.throw(409, 'Player ' + playerID + ' not available');
-    }
+      if (playerID === undefined || playerID === null) {
+        playerID = getFirstAvailablePlayerID(metadata.players);
+        if (playerID === undefined) {
+          const numPlayers = getNumPlayers(metadata.players);
+          ctx.throw(
+            409,
+            `Match ${matchID} reached maximum number of players (${numPlayers})`,
+          );
+        }
+      }
 
-    if (data) {
-      metadata.players[playerID].data = data;
-    }
-    metadata.players[playerID].name = playerName;
-    const playerCredentials = await auth.generateCredentials(ctx);
-    metadata.players[playerID].credentials = playerCredentials;
+      if (!metadata.players[playerID]) {
+        ctx.throw(404, 'Player ' + playerID + ' not found');
+      }
+      if (metadata.players[playerID].name) {
+        ctx.throw(409, 'Player ' + playerID + ' not available');
+      }
 
-    await db.setMetadata(matchID, metadata);
-    broadcastMatchData(matchID, metadata);
+      if (data) {
+        metadata.players[playerID].data = data;
+      }
+      metadata.players[playerID].name = playerName;
+      const playerCredentials = await auth.generateCredentials(ctx);
+      metadata.players[playerID].credentials = playerCredentials;
 
-    const body: LobbyAPI.JoinedMatch = { playerID, playerCredentials };
-    ctx.body = body;
+      await db.setMetadata(matchID, metadata);
+      broadcastMatchData(matchID, metadata);
+
+      const body: LobbyAPI.JoinedMatch = { playerID, playerCredentials };
+      ctx.body = body;
+    });
   });
 
   /**
@@ -455,22 +470,20 @@ export const configureRouter = ({
       transport ? transport.createTransportAPI(matchID) : noopTransportAPI,
       auth,
     );
-    const leaveGame = () =>
-      master.onPlayerLeave(matchID, playerID, credentials);
-    const result = transport
-      ? await transport.getMatchQueue(matchID).add(leaveGame)
-      : await leaveGame();
+    await runInMatchQueue(matchID, async () => {
+      const result = await master.onPlayerLeave(matchID, playerID, credentials);
 
-    if (result && result.error) {
-      ctx.throw(result.error === 'unauthorized' ? 403 : 400, result.error);
-    }
+      if (result && result.error) {
+        ctx.throw(result.error === 'unauthorized' ? 403 : 400, result.error);
+      }
 
-    await clearPlayerSlot({
-      ctx,
-      matchID,
-      gameName,
-      playerID,
-      credentials,
+      await clearPlayerSlot({
+        ctx,
+        matchID,
+        gameName,
+        playerID,
+        credentials,
+      });
     });
     ctx.body = {};
   });
@@ -491,60 +504,62 @@ export const configureRouter = ({
     const playerID = (ctx.request.body as any)?.playerID;
     const credentials = (ctx.request.body as any)?.credentials;
     const unlisted = (ctx.request.body as any)?.unlisted;
-    const { metadata } = await (db as StorageAPI.Async).fetch(matchID, {
-      metadata: true,
+    await runInMatchQueue(matchID, async () => {
+      const { metadata } = await (db as StorageAPI.Async).fetch(matchID, {
+        metadata: true,
+      });
+
+      if (playerID === undefined || playerID === null) {
+        ctx.throw(403, 'playerID is required');
+      }
+
+      if (!metadata) {
+        ctx.throw(404, 'Match ' + matchID + ' not found');
+      }
+      if (!metadata.players[playerID]) {
+        ctx.throw(404, 'Player ' + playerID + ' not found');
+      }
+      const isAuthorized = await auth.authenticateCredentials({
+        playerID,
+        credentials,
+        metadata,
+      });
+      if (!isAuthorized) {
+        ctx.throw(403, 'Invalid credentials');
+      }
+
+      // Check if nextMatch is already set, if so, return that id.
+      if (metadata.nextMatchID) {
+        ctx.body = { nextMatchID: metadata.nextMatchID };
+        return;
+      }
+
+      // User-data to pass to the game setup function.
+      const setupData =
+        (ctx.request.body as any)?.setupData || metadata.setupData;
+      // The number of players for this game instance.
+      const numPlayers =
+        Number.parseInt((ctx.request.body as any)?.numPlayers) ||
+        // eslint-disable-next-line unicorn/explicit-length-check
+        Object.keys(metadata.players).length;
+
+      const game = games.find((g) => g.name === gameName);
+      const nextMatchID = await CreateMatch({
+        ctx,
+        db,
+        game,
+        numPlayers,
+        setupData,
+        uuid,
+        unlisted,
+      });
+      metadata.nextMatchID = nextMatchID;
+
+      await db.setMetadata(matchID, metadata);
+
+      const body: LobbyAPI.NextMatch = { nextMatchID };
+      ctx.body = body;
     });
-
-    if (playerID === undefined || playerID === null) {
-      ctx.throw(403, 'playerID is required');
-    }
-
-    if (!metadata) {
-      ctx.throw(404, 'Match ' + matchID + ' not found');
-    }
-    if (!metadata.players[playerID]) {
-      ctx.throw(404, 'Player ' + playerID + ' not found');
-    }
-    const isAuthorized = await auth.authenticateCredentials({
-      playerID,
-      credentials,
-      metadata,
-    });
-    if (!isAuthorized) {
-      ctx.throw(403, 'Invalid credentials');
-    }
-
-    // Check if nextMatch is already set, if so, return that id.
-    if (metadata.nextMatchID) {
-      ctx.body = { nextMatchID: metadata.nextMatchID };
-      return;
-    }
-
-    // User-data to pass to the game setup function.
-    const setupData =
-      (ctx.request.body as any)?.setupData || metadata.setupData;
-    // The number of players for this game instance.
-    const numPlayers =
-      Number.parseInt((ctx.request.body as any)?.numPlayers) ||
-      // eslint-disable-next-line unicorn/explicit-length-check
-      Object.keys(metadata.players).length;
-
-    const game = games.find((g) => g.name === gameName);
-    const nextMatchID = await CreateMatch({
-      ctx,
-      db,
-      game,
-      numPlayers,
-      setupData,
-      uuid,
-      unlisted,
-    });
-    metadata.nextMatchID = nextMatchID;
-
-    await db.setMetadata(matchID, metadata);
-
-    const body: LobbyAPI.NextMatch = { nextMatchID };
-    ctx.body = body;
   });
 
   const updatePlayerMetadata = async (ctx: Koa.Context) => {
@@ -553,42 +568,44 @@ export const configureRouter = ({
     const credentials = (ctx.request.body as any)?.credentials;
     const newName = (ctx.request.body as any)?.newName;
     const data = (ctx.request.body as any)?.data;
-    const { metadata } = await (db as StorageAPI.Async).fetch(matchID, {
-      metadata: true,
-    });
-    if (playerID === undefined) {
-      ctx.throw(403, 'playerID is required');
-    }
-    if (data === undefined && !newName) {
-      ctx.throw(403, 'newName or data is required');
-    }
-    if (newName && typeof newName !== 'string') {
-      ctx.throw(403, `newName must be a string, got ${typeof newName}`);
-    }
-    if (!metadata) {
-      ctx.throw(404, 'Match ' + matchID + ' not found');
-    }
-    if (!metadata.players[playerID]) {
-      ctx.throw(404, 'Player ' + playerID + ' not found');
-    }
-    const isAuthorized = await auth.authenticateCredentials({
-      playerID,
-      credentials,
-      metadata,
-    });
-    if (!isAuthorized) {
-      ctx.throw(403, 'Invalid credentials');
-    }
+    await runInMatchQueue(matchID, async () => {
+      const { metadata } = await (db as StorageAPI.Async).fetch(matchID, {
+        metadata: true,
+      });
+      if (playerID === undefined) {
+        ctx.throw(403, 'playerID is required');
+      }
+      if (data === undefined && !newName) {
+        ctx.throw(403, 'newName or data is required');
+      }
+      if (newName && typeof newName !== 'string') {
+        ctx.throw(403, `newName must be a string, got ${typeof newName}`);
+      }
+      if (!metadata) {
+        ctx.throw(404, 'Match ' + matchID + ' not found');
+      }
+      if (!metadata.players[playerID]) {
+        ctx.throw(404, 'Player ' + playerID + ' not found');
+      }
+      const isAuthorized = await auth.authenticateCredentials({
+        playerID,
+        credentials,
+        metadata,
+      });
+      if (!isAuthorized) {
+        ctx.throw(403, 'Invalid credentials');
+      }
 
-    if (newName) {
-      metadata.players[playerID].name = newName;
-    }
-    if (data) {
-      metadata.players[playerID].data = data;
-    }
-    await db.setMetadata(matchID, metadata);
-    broadcastMatchData(matchID, metadata);
-    ctx.body = {};
+      if (newName) {
+        metadata.players[playerID].name = newName;
+      }
+      if (data) {
+        metadata.players[playerID].data = data;
+      }
+      await db.setMetadata(matchID, metadata);
+      broadcastMatchData(matchID, metadata);
+      ctx.body = {};
+    });
   };
 
   /**
