@@ -341,3 +341,38 @@ describe('connect / disconnect', () => {
     expect(roomInfo.get('matchID')).toBeUndefined();
   });
 });
+
+describe('match queue', () => {
+  const auth = new Auth({ authenticateCredentials: () => true });
+  const app: any = { context: { auth }, callback: () => () => {} };
+  const games = [ProcessGameConfig({ seed: 0 })];
+
+  test('is kept while it has work, even if the last client leaves', async () => {
+    const transport = new SocketIOTestAdapter();
+    transport.init(app, games);
+    const { socket } = app.context.io;
+    await socket.receive('sync', 'matchID', '0', undefined, 2);
+
+    const order: string[] = [];
+    const slowTask = transport.getMatchQueue('matchID').add(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      order.push('slow task');
+    });
+    await socket.receive('disconnect');
+    await transport.getMatchQueue('matchID').add(async () => {
+      order.push('next task');
+    });
+    await slowTask;
+
+    expect(order).toEqual(['slow task', 'next task']);
+  });
+
+  test('is deleted once it is idle and the match has no clients', async () => {
+    const transport = new SocketIOTestAdapter();
+    const queue = transport.getMatchQueue('matchID');
+    await queue.add(async () => {});
+    await queue.onIdle();
+
+    expect(transport.getMatchQueue('matchID')).not.toBe(queue);
+  });
+});
