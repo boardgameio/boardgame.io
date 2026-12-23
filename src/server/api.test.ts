@@ -23,6 +23,8 @@ import { InitializeGame } from '../core/initialize';
 import { Auth } from './auth';
 import * as StorageAPI from './db/base';
 import { InMemory } from './db/inmemory';
+import { SocketIO } from './transport/socketio';
+import { Master } from '../master/master';
 import { Origins } from './cors';
 import type { Game, Server } from '../types';
 
@@ -2196,6 +2198,101 @@ describe('.configureRouter', () => {
           .set('Origin', origin)
           .expect('Vary', 'Origin')
           .expect('Access-Control-Allow-Origin', origin);
+      });
+    });
+  });
+
+  describe('when several requests change the same match', () => {
+    const matchID = 'matchID';
+    const game = ProcessGameConfig({ name: 'foo' });
+    const auth = new Auth();
+
+    // Returns copies after a delay, like a database would.
+    class SlowStorage extends AsyncStorage {
+      metadata: Server.MatchData;
+
+      async fetch(): Promise<any> {
+        const metadata = JSON.parse(JSON.stringify(this.metadata));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { metadata };
+      }
+
+      async setMetadata(_: string, metadata: Server.MatchData) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        this.metadata = metadata;
+      }
+    }
+
+    let db: SlowStorage;
+    let transport: SocketIO;
+    let app: Server.App;
+
+    const join = (playerID?: string) =>
+      apiCall(app)
+        .post(`/games/foo/${matchID}/join`)
+        .send({ playerID, playerName: `player ${playerID}` });
+
+    const connect = (playerID: string) => {
+      const transportAPI = transport.createTransportAPI(matchID);
+      const master = new Master(game, db, transportAPI, auth);
+      return transport
+        .getMatchQueue(matchID)
+        .add(() =>
+          master.onConnectionChange(matchID, playerID, 'credentials', true),
+        );
+    };
+
+    beforeEach(() => {
+      db = new SlowStorage();
+      db.metadata = {
+        gameName: 'foo',
+        players: {
+          '0': { id: 0, name: 'alice', credentials: 'credentials' },
+          '1': { id: 1 },
+          '2': { id: 2 },
+        },
+        createdAt: 0,
+        updatedAt: 0,
+      };
+      transport = new SocketIO();
+      app = createApiServer({ db, auth, games: [game], transport });
+    });
+
+    test('keeps a join and a connection change', async () => {
+      const [response] = await Promise.all([join('1'), connect('0')]);
+
+      expect(response.status).toEqual(200);
+      expect(db.metadata.players['0'].isConnected).toBe(true);
+      expect(db.metadata.players['1'].name).toBe('player 1');
+    });
+
+    test('keeps both joins', async () => {
+      const responses = await Promise.all([join('1'), join('2')]);
+
+      expect(responses.map(({ status }) => status)).toEqual([200, 200]);
+      expect(db.metadata.players['1'].name).toBe('player 1');
+      expect(db.metadata.players['2'].name).toBe('player 2');
+    });
+
+    test('gives each join its own seat', async () => {
+      const responses = await Promise.all([join(), join()]);
+
+      const playerIDs = responses.map(({ body }) => body.playerID);
+      expect(new Set(playerIDs)).toEqual(new Set(['1', '2']));
+    });
+
+    test('keeps a rename and a connection change', async () => {
+      const [response] = await Promise.all([
+        apiCall(app)
+          .post(`/games/foo/${matchID}/update`)
+          .send({ playerID: '0', credentials: 'credentials', newName: 'ali' }),
+        connect('0'),
+      ]);
+
+      expect(response.status).toEqual(200);
+      expect(db.metadata.players['0']).toMatchObject({
+        name: 'ali',
+        isConnected: true,
       });
     });
   });
